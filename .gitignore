@@ -1,0 +1,27 @@
+# Local Python environment and generated files
+/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local Whisper model
+/model/
+
+# Private transcripts, logs and audio recordings
+*.log
+*.log.*
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.webm
+
+# Local environment variables
+.env
+.env.*
+!.env.example
+
+# Windows metadata
+Thumbs.db
+Desktop.ini
