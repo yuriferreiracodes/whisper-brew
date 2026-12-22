@@ -41,6 +41,8 @@ for sub in ("cublas", "cudnn", "cuda_nvrtc"):
         os.add_dll_directory(str(d))
         os.environ["PATH"] = str(d) + os.pathsep + os.environ["PATH"]
 
+from recorder import Recorder, SAMPLE_RATE  # noqa: E402
+
 import numpy as np            # noqa: E402
 import sounddevice as sd      # noqa: E402
 import keyboard               # noqa: E402
@@ -52,13 +54,13 @@ from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget  # noqa: E402
 
 user32 = ctypes.windll.user32
-SR = 16000
 
 LABELS = {
     "loading": "Loading model…",
     "idle": f"Ready — hold {HOTKEY.upper()} or click the button",
     "recording": "Recording… (release the key or click to stop)",
     "transcribing": "Transcribing…",
+    "mic_error": "Microphone error — try again",
     "error": "Error — see whisper_brew.log",
 }
 
@@ -97,7 +99,7 @@ def tray_icon(state):
             mic_renderer(WHITE if state == "recording" else "#1f2937", 2.4).render(
                 p, QRectF(pad, pad, size - 2 * pad, size - 2 * pad))
         else:
-            color = {"idle": WHITE, "loading": GRAY, "error": RED}[state]
+            color = {"idle": WHITE, "loading": GRAY, "mic_error": RED, "error": RED}[state]
             pad = size * 0.04
             mic_renderer(color, 2.2).render(p, QRectF(pad, pad, size - 2 * pad, size - 2 * pad))
         p.end()
@@ -114,8 +116,7 @@ class WhisperBrew:
         self.bridge = bridge
         self.state = "loading"
         self.model = None
-        self.frames = []
-        self.stream = None
+        self.recorder = Recorder(sd.InputStream)
         self.target_hwnd = None
         self.lock = threading.Lock()
         self.jobs = queue.Queue()
@@ -130,7 +131,7 @@ class WhisperBrew:
             from faster_whisper import WhisperModel
             t = time.time()
             self.model = WhisperModel(str(MODEL_DIR), device="cuda", compute_type="float16")
-            self.model.transcribe(np.zeros(SR, dtype=np.float32), language=LANGUAGE)  # Warm up
+            self.model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language=LANGUAGE)  # Warm up
             log.info("Model loaded in %.1fs", time.time() - t)
             self.set_state("idle")
         except Exception:
@@ -140,17 +141,14 @@ class WhisperBrew:
     # ---------- Recording ----------
     def start(self):
         with self.lock:
-            if self.state != "idle":
+            if self.state not in ("idle", "mic_error"):
                 return
             self.target_hwnd = user32.GetForegroundWindow()
-            self.frames = []
             try:
-                self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32",
-                                             callback=lambda d, *_: self.frames.append(d.copy()))
-                self.stream.start()
+                self.recorder.start()
             except Exception:
                 log.exception("Failed to open the microphone")
-                self.set_state("error")
+                self.set_state("mic_error")
                 return
             self.set_state("recording")
 
@@ -158,11 +156,13 @@ class WhisperBrew:
         with self.lock:
             if self.state != "recording":
                 return
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
-            audio = np.concatenate(self.frames)[:, 0] if self.frames else np.zeros(0, np.float32)
-            if len(audio) < SR * 0.3:
+            try:
+                audio = self.recorder.stop()
+            except Exception:
+                log.exception("Failed to finish recording")
+                self.set_state("mic_error")
+                return
+            if audio is None:
                 self.set_state("idle")
                 return
             self.set_state("transcribing")
@@ -183,7 +183,7 @@ class WhisperBrew:
                                                 condition_on_previous_text=False,
                                                 initial_prompt=INITIAL_PROMPT)
                 text = " ".join(s.text.strip() for s in segs).strip()
-                log.info("%.1fs of audio -> %.2fs: %s", len(audio) / SR, time.time() - t, text)
+                log.info("%.1fs of audio -> %.2fs: %s", len(audio) / SAMPLE_RATE, time.time() - t, text)
                 if text:
                     paste(text, hwnd)
             except Exception:
@@ -271,8 +271,11 @@ class FloatingButton(QWidget):
                 p.drawEllipse(c, rr, rr)
 
         # Button body
-        fill = {"recording": QColor(RED), "error": QColor("#7f1d1d")}.get(
-            st, QColor("#2a2c31") if self.hover else QColor("#1c1d21"))
+        fill = QColor("#2a2c31" if self.hover else "#1c1d21")
+        if st == "recording":
+            fill = QColor(RED)
+        elif st in ("error", "mic_error"):
+            fill = QColor("#7f1d1d")
         p.setPen(QPen(QColor(255, 255, 255, 34), 1) if st != "recording" else Qt.NoPen)
         p.setBrush(fill)
         p.drawEllipse(c, r, r)
@@ -287,7 +290,7 @@ class FloatingButton(QWidget):
             p.drawArc(QRectF(c.x() - rr, c.y() - rr, 2 * rr, 2 * rr), int(-t * 360 * 16) % (360 * 16), 100 * 16)
 
         # Microphone
-        color = {"recording": WHITE, "transcribing": AMBER, "loading": GRAY, "error": WHITE}.get(st, WHITE)
+        color = {"transcribing": AMBER, "loading": GRAY}.get(st, WHITE)
         g = BUTTON * 0.52
         mic_renderer(color, 2.0).render(p, QRectF(c.x() - g / 2, c.y() - g / 2, g, g))
         p.end()
