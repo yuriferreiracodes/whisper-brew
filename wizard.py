@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QHBox
                                QVBoxLayout, QWidget)
 
 import models
-from art import RED, WHITE, mic_renderer
+from art import GRAY, RED, WHITE, mic_renderer
 from i18n import LANGUAGES, current_language, set_language, t
 from settings import starts_with_windows
 
@@ -30,6 +30,10 @@ QComboBox, QPlainTextEdit { background: #23252a; border: 1px solid #3a3d44; bord
 QComboBox:focus, QPlainTextEdit:focus { border-color: #ef4444; }
 QComboBox::drop-down { border: none; width: 24px; }
 QComboBox QAbstractItemView { background: #23252a; selection-background-color: #3a3d44; }
+QScrollBar:vertical { background: transparent; width: 8px; }
+QScrollBar::handle:vertical { background: #4b5563; border-radius: 4px; min-height: 20px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QPushButton { background: #2a2c31; border: 1px solid #3a3d44; border-radius: 6px; padding: 8px 20px; }
 QPushButton:hover, QPushButton:focus { border-color: #9ca3af; }
 QPushButton#primary { background: #dc2626; border-color: #dc2626; color: white; font-weight: 600; }
@@ -52,6 +56,19 @@ def label(name=None):
     return w
 
 
+class Combo(QComboBox):
+    """The style sheet hides the native arrow, so draw one."""
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(GRAY), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 16, self.height() / 2
+        p.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
+        p.end()
+
+
 def select(combo, value):
     combo.setCurrentIndex(max(0, combo.findData(value)))
 
@@ -61,19 +78,19 @@ class SettingsForm(QWidget):
 
     def __init__(self, settings, microphones):
         super().__init__()
-        self.mic = QComboBox()
+        self.mic = Combo()
         self.mic.addItem("", "")
         saved = settings["microphone"]
         for name in microphones + ([saved] if saved and saved not in microphones else []):
             self.mic.addItem(name, name)
         select(self.mic, saved)
 
-        self.hotkey = QComboBox()
+        self.hotkey = Combo()
         for key in HOTKEYS + ([settings["hotkey"]] if settings["hotkey"] not in HOTKEYS else []):
             self.hotkey.addItem(key.title(), key)
         select(self.hotkey, settings["hotkey"])
 
-        self.language = QComboBox()
+        self.language = Combo()
         for code, name in LANGUAGES.items():
             self.language.addItem(name, code)
         self.language.addItem("", "auto")
@@ -134,7 +151,7 @@ class SettingsDialog(QDialog):
         self.setStyleSheet(STYLE)
         self.setWindowTitle(f"Whisper Brew — {t('settings_title')}")
         self.setMinimumWidth(480)
-        self.ui_language = QComboBox()
+        self.ui_language = Combo()
         self.ui_language.addItem(t("automatic"), "auto")
         for code, name in LANGUAGES.items():
             self.ui_language.addItem(name, code)
@@ -232,7 +249,7 @@ class Wizard(QWidget):
         self.pages = QStackedWidget()
 
         # Welcome
-        self.picker = QComboBox()
+        self.picker = Combo()
         for code, name in LANGUAGES.items():
             self.picker.addItem(name, code)
         select(self.picker, current_language())

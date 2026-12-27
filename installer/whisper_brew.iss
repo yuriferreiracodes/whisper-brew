@@ -16,6 +16,8 @@ RedirectionGuard=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
+; Smallest total with packages and the CPU model. NVIDIA PCs need about 4 GB.
+ExtraDiskSpaceRequired=1000000000
 AppMutex=Local\WhisperBrew
 SourceDir=..
 OutputDir=dist
