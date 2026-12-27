@@ -1,8 +1,7 @@
 """Hold F8 or click the floating button to dictate into the active window.
-Whisper large-v3-turbo runs locally on the GPU. Qt provides the desktop UI."""
+Whisper large-v3-turbo runs locally on the GPU or CPU. Qt provides the desktop UI."""
 import ctypes
 import logging
-import math
 import os
 import queue
 import sys
@@ -10,27 +9,27 @@ import threading
 import time
 from pathlib import Path
 
+from i18n import set_language, t
+from settings import DEFAULTS, load_settings, save_settings, start_with_windows
+
 BASE = Path(__file__).resolve().parent
 
-# ---------------- Settings ----------------
-HOTKEY = "f8"                 # Hold to speak
-LANGUAGE = "pt"               # None = detect automatically
-MODEL_DIR = BASE / "model"    # faster-whisper large-v3-turbo
+SETTINGS_FILE = BASE / "settings.json"
 BUTTON = 44                   # Button diameter in logical pixels
 MARGIN = 14                   # Distance from the corner
-# Help Whisper recognize technical terms.
-INITIAL_PROMPT = ("Claude, Claude Code, Python, Rust, LangGraph, LangChain, RAG, LLM, API, "
-                  "deploy, commit, pull request, Laravel, Docker, Terraform, n8n, prompt.")
-# ----------------------------------------------
 
 logging.basicConfig(filename=BASE / "whisper_brew.log", level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
 log = logging.getLogger("whisper_brew")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # Keep download URLs out of the log
+
+settings = load_settings(SETTINGS_FILE)
+set_language(settings["ui_language"])
 
 # Allow only one instance.
 _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\WhisperBrew")
 if ctypes.windll.kernel32.GetLastError() == 183:
-    ctypes.windll.user32.MessageBoxW(None, "Whisper Brew is already running. Check the system tray.", "Whisper Brew", 0x40)
+    ctypes.windll.user32.MessageBoxW(None, t("running"), "Whisper Brew", 0x40)
     sys.exit(0)
 
 # CUDA DLLs installed with pip
@@ -43,80 +42,50 @@ for sub in ("cublas", "cudnn", "cuda_nvrtc"):
 
 from recorder import Recorder, SAMPLE_RATE  # noqa: E402
 
-import numpy as np            # noqa: E402
 import sounddevice as sd      # noqa: E402
 import keyboard               # noqa: E402
 import pyperclip              # noqa: E402
-from PySide6.QtCore import QByteArray, QObject, QPointF, QRectF, Qt, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QIcon, QPainter, QPen,  # noqa: E402
-                           QPixmap, QRadialGradient)
-from PySide6.QtSvg import QSvgRenderer  # noqa: E402
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal  # noqa: E402
+from PySide6.QtGui import QAction, QBrush, QColor, QCursor, QPainter, QPen, QRadialGradient  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget  # noqa: E402
+
+import models  # noqa: E402  After PySide6, which brings the C++ runtime
+from art import AMBER, GRAY, RED, WHITE, mic_renderer, tray_icon  # noqa: E402
+from wizard import SettingsDialog, Wizard  # noqa: E402
 
 user32 = ctypes.windll.user32
 
-LABELS = {
-    "loading": "Loading model…",
-    "idle": f"Ready — hold {HOTKEY.upper()} or click the button",
-    "recording": "Recording… (release the key or click to stop)",
-    "transcribing": "Transcribing…",
-    "mic_error": "Microphone error — try again",
-    "error": "Error — see whisper_brew.log",
-}
-
-RED, AMBER, WHITE, GRAY = "#ef4444", "#f59e0b", "#ffffff", "#9ca3af"
-
-MIC_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{c}"
- stroke-width="{w}" stroke-linecap="round" stroke-linejoin="round">
- <rect x="8.75" y="2" width="6.5" height="12.5" rx="3.25" fill="{c}" stroke="none"/>
- <path d="M5 11a7 7 0 0 0 14 0"/>
- <path d="M12 18v3.5"/>
-</svg>"""
-
-_svg_cache = {}
+STATES = ("setup", "loading", "idle", "recording", "transcribing", "mic_error", "error")
 
 
-def mic_renderer(color, width=2.0):
-    key = (color, width)
-    if key not in _svg_cache:
-        _svg_cache[key] = QSvgRenderer(QByteArray(MIC_SVG.format(c=color, w=width).encode()))
-    return _svg_cache[key]
+def input_devices():
+    """Return (index, name) for the microphones of the default audio system."""
+    return [(i, d["name"]) for i, d in enumerate(sd.query_devices())
+            if d["max_input_channels"] and d["hostapi"] == sd.default.hostapi]
 
 
-# ---------- Render the tray icon at each size ----------
-def tray_icon(state):
-    icon = QIcon()
-    for size in (16, 20, 24, 32, 40, 48, 64, 128):
-        pm = QPixmap(size, size)
-        pm.fill(Qt.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.Antialiasing)
-        if state in ("recording", "transcribing"):
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(RED if state == "recording" else AMBER))
-            p.drawEllipse(QRectF(0.5, 0.5, size - 1, size - 1))
-            pad = size * 0.2
-            mic_renderer(WHITE if state == "recording" else "#1f2937", 2.4).render(
-                p, QRectF(pad, pad, size - 2 * pad, size - 2 * pad))
-        else:
-            color = {"idle": WHITE, "loading": GRAY, "mic_error": RED, "error": RED}[state]
-            pad = size * 0.04
-            mic_renderer(color, 2.2).render(p, QRectF(pad, pad, size - 2 * pad, size - 2 * pad))
-        p.end()
-        icon.addPixmap(pm)
-    return icon
+def open_stream(**options):
+    """Open the chosen microphone, or the Windows default if it is missing."""
+    name = settings["microphone"]
+    device = next((i for i, n in input_devices() if n == name), None) if name else None
+    if name and device is None:
+        log.warning("The chosen microphone is missing. Using the default")
+    return sd.InputStream(device=device, **options)
 
 
 class Bridge(QObject):
     state_changed = Signal(str)
+    settings_changed = Signal()
 
 
 class WhisperBrew:
     def __init__(self, bridge):
         self.bridge = bridge
+        self.settings = settings
         self.state = "loading"
         self.model = None
-        self.recorder = Recorder(sd.InputStream)
+        self.hook = None
+        self.recorder = Recorder(open_stream)
         self.target_hwnd = None
         self.lock = threading.Lock()
         self.jobs = queue.Queue()
@@ -125,18 +94,56 @@ class WhisperBrew:
         self.state = s
         self.bridge.state_changed.emit(s)
 
+    def label(self):
+        return t(self.state, key=settings["hotkey"].upper())
+
+    def language(self):
+        return None if settings["language"] == "auto" else settings["language"]
+
+    # ---------- Settings ----------
+    def apply(self, changes, autostart):
+        """Save changes and use them now. Leave autostart alone when it is None."""
+        save_settings(SETTINGS_FILE, {**settings, **changes})
+        settings.update(changes)
+        if autostart is not None:
+            start_with_windows(autostart, BASE / "start.vbs")
+        set_language(settings["ui_language"])
+        self.bind_hotkey()
+        self.bridge.settings_changed.emit()
+
+    def bind_hotkey(self):
+        if self.hook:
+            keyboard.unhook(self.hook)
+            self.hook = None
+        try:
+            keyboard.key_to_scan_codes(settings["hotkey"])
+        except ValueError:
+            log.warning("Unknown hotkey in settings.json. Using the default")
+            settings["hotkey"] = DEFAULTS["hotkey"]
+        # One hook for both events: keyboard cannot remove two hooks on one key.
+        self.hook = keyboard.hook_key(settings["hotkey"], self.on_hotkey, suppress=True)
+
+    def on_hotkey(self, event):
+        if event.event_type == keyboard.KEY_DOWN:
+            self.start()
+        else:
+            self.stop()
+
+    def quit(self):
+        os._exit(0)
+
     # ---------- Model ----------
     def load_model(self):
+        """Load the model and return True when it is ready."""
+        self.set_state("loading")
         try:
-            from faster_whisper import WhisperModel
-            t = time.time()
-            self.model = WhisperModel(str(MODEL_DIR), device="cuda", compute_type="float16")
-            self.model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language=LANGUAGE)  # Warm up
-            log.info("Model loaded in %.1fs", time.time() - t)
-            self.set_state("idle")
+            self.model = models.open_model(settings["device"], self.language())
         except Exception:
             log.exception("Failed to load the model")
             self.set_state("error")
+            return False
+        self.set_state("idle")
+        return True
 
     # ---------- Recording ----------
     def start(self):
@@ -179,11 +186,13 @@ class WhisperBrew:
             audio, hwnd = self.jobs.get()
             try:
                 t = time.time()
-                segs, _ = self.model.transcribe(audio, language=LANGUAGE, beam_size=5, vad_filter=True,
+                segs, _ = self.model.transcribe(audio, language=self.language(), beam_size=5, vad_filter=True,
                                                 condition_on_previous_text=False,
-                                                initial_prompt=INITIAL_PROMPT)
+                                                initial_prompt=settings["initial_prompt"])
                 text = " ".join(s.text.strip() for s in segs).strip()
-                log.info("%.1fs of audio -> %.2fs: %s", len(audio) / SAMPLE_RATE, time.time() - t, text)
+                log.info("%.1fs of audio -> %.2fs", len(audio) / SAMPLE_RATE, time.time() - t)
+                if settings["log_transcripts"]:
+                    log.info("Text: %s", text)
                 if text:
                     paste(text, hwnd)
             except Exception:
@@ -219,7 +228,6 @@ class FloatingButton(QWidget):
         side = BUTTON + 2 * self.PAD
         self.setFixedSize(side, side)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip(f"Whisper Brew — click or hold {HOTKEY.upper()}")
         self.hover = False
         self.press_pos = None
         self.dragged = False
@@ -290,7 +298,7 @@ class FloatingButton(QWidget):
             p.drawArc(QRectF(c.x() - rr, c.y() - rr, 2 * rr, 2 * rr), int(-t * 360 * 16) % (360 * 16), 100 * 16)
 
         # Microphone
-        color = {"transcribing": AMBER, "loading": GRAY}.get(st, WHITE)
+        color = {"transcribing": AMBER, "loading": GRAY, "setup": GRAY}.get(st, WHITE)
         g = BUTTON * 0.52
         mic_renderer(color, 2.0).render(p, QRectF(c.x() - g / 2, c.y() - g / 2, g, g))
         p.end()
@@ -333,23 +341,40 @@ def main():
     bridge = Bridge()
     app = WhisperBrew(bridge)
 
-    icons = {s: tray_icon(s) for s in LABELS}
+    icons = {s: tray_icon(s) for s in STATES}
+    qapp.setWindowIcon(tray_icon("recording"))
     btn = FloatingButton(app)
+    windows = {}  # Keep open windows alive
+
+    def open_settings():
+        if "wizard" in windows:
+            windows["wizard"].activateWindow()
+            return
+        if "settings" not in windows:
+            dialog = windows["settings"] = SettingsDialog(app, [n for _, n in input_devices()])
+            dialog.finished.connect(lambda _: windows.pop("settings").deleteLater())
+            dialog.show()
+        windows["settings"].raise_()
+        windows["settings"].activateWindow()
 
     menu = QMenu()
     status = QAction(menu)
     status.setEnabled(False)
     menu.addAction(status)
     menu.addSeparator()
-    act_rec = menu.addAction("Record / stop")
+    act_rec = menu.addAction("")
     act_rec.triggered.connect(lambda: threading.Thread(target=app.toggle, daemon=True).start())
-    act_btn = menu.addAction("Show floating button")
+    act_btn = menu.addAction("")
     act_btn.setCheckable(True)
     act_btn.setChecked(True)
     act_btn.toggled.connect(lambda on: btn.setVisible(on))
-    menu.addAction("Open log").triggered.connect(lambda: os.startfile(BASE / "whisper_brew.log"))
+    act_settings = menu.addAction("")
+    act_settings.triggered.connect(open_settings)
+    act_log = menu.addAction("")
+    act_log.triggered.connect(lambda: os.startfile(BASE / "whisper_brew.log"))
     menu.addSeparator()
-    menu.addAction("Quit").triggered.connect(lambda: os._exit(0))
+    act_quit = menu.addAction("")
+    act_quit.triggered.connect(app.quit)
     btn.menu = menu
 
     tray = QSystemTrayIcon(icons["loading"])
@@ -357,21 +382,39 @@ def main():
     tray.activated.connect(lambda reason: threading.Thread(target=app.toggle, daemon=True).start()
                            if reason == QSystemTrayIcon.Trigger else None)
 
-    def on_state(s):
-        tray.setIcon(icons[s])
-        tray.setToolTip(f"Whisper Brew — {LABELS[s]}")
-        status.setText(f"Whisper Brew — {LABELS[s]}")
-        btn.on_state(s)
+    def on_state(_=None):
+        tray.setIcon(icons[app.state])
+        tray.setToolTip(f"Whisper Brew — {app.label()}")
+        status.setText(f"Whisper Brew — {app.label()}")
+        btn.on_state(app.state)
+
+    def retranslate():
+        for action, key in ((act_rec, "record"), (act_btn, "show_button"), (act_settings, "settings"),
+                            (act_log, "open_log"), (act_quit, "quit")):
+            action.setText(t(key))
+        btn.setToolTip(t("tooltip", key=settings["hotkey"].upper()))
+        on_state()
 
     bridge.state_changed.connect(on_state)
-    on_state("loading")
-    tray.show()
-    btn.show()
-
-    threading.Thread(target=app.load_model, daemon=True).start()
+    bridge.settings_changed.connect(retranslate)
+    app.bind_hotkey()
     threading.Thread(target=app.worker, daemon=True).start()
-    keyboard.on_press_key(HOTKEY, lambda e: app.start(), suppress=True)
-    keyboard.on_release_key(HOTKEY, lambda e: app.stop(), suppress=True)
+
+    if settings["setup_done"] and models.any_ready():
+        btn.show()
+        threading.Thread(target=app.load_model, daemon=True).start()
+    else:
+        app.state = "setup"
+        wizard = windows["wizard"] = Wizard(app, bridge, [n for _, n in input_devices()])
+
+        def finish_setup():
+            windows.pop("wizard").deleteLater()
+            btn.setVisible(act_btn.isChecked())
+
+        wizard.finished.connect(finish_setup)
+        wizard.show()
+    retranslate()
+    tray.show()
 
     sys.exit(qapp.exec())
 

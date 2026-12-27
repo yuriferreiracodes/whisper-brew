@@ -1,11 +1,16 @@
 # Local Python environment and generated files
 /.venv/
+/python/
+/dist/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 
 # Local Whisper model
 /model/
+/model.partial/
+/model-small/
+/model-small.partial/
 
 # Private transcripts, logs and audio recordings
 *.log
@@ -16,6 +21,10 @@ __pycache__/
 *.flac
 *.ogg
 *.webm
+
+# Personal settings
+/settings.json
+/settings.tmp
 
 # Local environment variables
 .env
