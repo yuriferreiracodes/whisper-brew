@@ -235,9 +235,11 @@ class Wizard(QWidget):
     finished = Signal()
     model_step = Signal(str, object)  # Sent from the model thread
 
-    def __init__(self, app, bridge, microphones):
+    def __init__(self, app, bridge, microphones, repair=False):
         super().__init__()
         self.app = app
+        self.repair = repair  # Opened because the model did not load
+        self.broken = repair
         self.step = "checking"  # State of the model page
         self.model = None
         self.done_bytes = 0
@@ -296,6 +298,8 @@ class Wizard(QWidget):
         self.model_step.connect(self.on_model_step)
         bridge.state_changed.connect(self.on_app_state)
         self.refresh()
+        if repair:
+            self.go(self.MODEL)
 
     def add_page(self, index, *widgets, top=None):
         """Add a page. None adds flexible space."""
@@ -332,6 +336,7 @@ class Wizard(QWidget):
             "loading": lambda: t("loading"),
             "ready": lambda: t("model_ready"),
             "failed": lambda: t("model_failed"),
+            "broken": lambda: t("model_broken", size=size),
         }[self.step]())
         self.bar.setVisible(self.step in ("checking", "downloading", "loading"))
         if self.step == "downloading":
@@ -341,9 +346,9 @@ class Wizard(QWidget):
             self.bar.setRange(0, 0)  # Busy
 
         on_model = page == self.MODEL
-        action = {"need": "download", "failed": "retry"}.get(self.step, "next") if on_model else "next"
+        action = {"need": "download", "broken": "download", "failed": "retry"}.get(self.step, "next") if on_model else "next"
         self.next.setText(t("finish" if page == self.TRY else action))
-        self.next.setEnabled(not on_model or self.step in ("need", "failed", "ready"))
+        self.next.setEnabled(not on_model or self.step in ("need", "broken", "failed", "ready"))
         self.back.setText(t("back"))
         self.back.setVisible(page > 0)
 
@@ -383,6 +388,8 @@ class Wizard(QWidget):
         if self.step == "ready":
             try_apply(self, self.app, {"setup_done": True}, None)
             self.finished.emit()
+        elif self.repair:
+            self.finished.emit()
         else:
             self.app.quit()
 
@@ -394,15 +401,16 @@ class Wizard(QWidget):
     def prepare_model(self, download):
         try:
             model = models.choose(self.app.settings["device"])
-            if not model.is_ready():
+            if self.broken or not model.is_ready():
                 if not download:
-                    self.model_step.emit("need", model)
+                    self.model_step.emit("broken" if self.broken else "need", model)
                     return
                 self.done_bytes = 0
                 self.model_step.emit("downloading", model)
                 models.download(model, lambda size: self.on_progress(size, model))
             self.model_step.emit("loading", model)
-            self.model_step.emit("ready" if self.app.load_model() else "failed", model)
+            self.broken = not self.app.load_model()
+            self.model_step.emit("broken" if self.broken else "ready", model)
         except Exception:
             log.exception("Could not prepare the model")
             self.model_step.emit("failed", None)

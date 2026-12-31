@@ -18,19 +18,11 @@ SETTINGS_FILE = BASE / "settings.json"
 BUTTON = 44                   # Button diameter in logical pixels
 MARGIN = 14                   # Distance from the corner
 
-logging.basicConfig(filename=BASE / "whisper_brew.log", level=logging.INFO,
-                    format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
 log = logging.getLogger("whisper_brew")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # Keep download URLs out of the log
 
 settings = load_settings(SETTINGS_FILE)
 set_language(settings["ui_language"])
-
-# Allow only one instance.
-_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\WhisperBrew")
-if ctypes.windll.kernel32.GetLastError() == 183:
-    ctypes.windll.user32.MessageBoxW(None, t("running"), "Whisper Brew", 0x40)
-    sys.exit(0)
 
 # CUDA DLLs installed with pip
 _sp = BASE / ".venv" / "Lib" / "site-packages" / "nvidia"
@@ -44,18 +36,24 @@ from recorder import Recorder, SAMPLE_RATE  # noqa: E402
 
 import sounddevice as sd      # noqa: E402
 import keyboard               # noqa: E402
-import pyperclip              # noqa: E402
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QAction, QBrush, QColor, QCursor, QPainter, QPen, QRadialGradient  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget  # noqa: E402
 
+import clipboard  # noqa: E402
 import models  # noqa: E402  After PySide6, which brings the C++ runtime
 from art import AMBER, GRAY, RED, WHITE, mic_renderer, tray_icon  # noqa: E402
 from wizard import SettingsDialog, Wizard  # noqa: E402
 
 user32 = ctypes.windll.user32
 
-STATES = ("setup", "loading", "idle", "recording", "transcribing", "mic_error", "error")
+STATES = ("setup", "loading", "idle", "recording", "transcribing", "mic_error", "failed", "copied", "error")
+READY = ("idle", "mic_error", "failed", "copied")  # States that accept a new recording
+
+PASTE_TIME = 0.6              # Seconds that a busy app has to read the clipboard
+TASKBAR = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForXamlIsland"}
+DESKTOP = {"Progman", "WorkerW"}
+WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, GWL_EXSTYLE = 0x80, 0x08000000, -20
 
 
 def input_devices():
@@ -75,6 +73,8 @@ def open_stream(**options):
 
 class Bridge(QObject):
     state_changed = Signal(str)
+    notice = Signal(str)  # Name of a text that the user must see
+    load_failed = Signal()
     settings_changed = Signal()
 
 
@@ -87,8 +87,13 @@ class WhisperBrew:
         self.hook = None
         self.recorder = Recorder(open_stream)
         self.target_hwnd = None
+        self.last_window = None  # The last window that can receive text
+        self.failed_job = None
         self.lock = threading.Lock()
         self.jobs = queue.Queue()
+        self.key_down = False
+        self.key_event = threading.Event()
+        threading.Thread(target=self.key_worker, daemon=True).start()
 
     def set_state(self, s):
         self.state = s
@@ -124,10 +129,18 @@ class WhisperBrew:
         self.hook = keyboard.hook_key(settings["hotkey"], self.on_hotkey, suppress=True)
 
     def on_hotkey(self, event):
-        if event.event_type == keyboard.KEY_DOWN:
-            self.start()
-        else:
-            self.stop()
+        """Return at once. All typing waits for this hook, and Windows drops slow hooks."""
+        self.key_down = event.event_type == keyboard.KEY_DOWN
+        self.key_event.set()
+
+    def key_worker(self):
+        while True:
+            self.key_event.wait()
+            self.key_event.clear()
+            if self.key_down:
+                self.start()
+            else:
+                self.stop()
 
     def quit(self):
         os._exit(0)
@@ -146,11 +159,17 @@ class WhisperBrew:
         return True
 
     # ---------- Recording ----------
+    def on_foreground(self, hwnd):
+        if accepts_text(hwnd):
+            self.last_window = hwnd
+
     def start(self):
         with self.lock:
-            if self.state not in ("idle", "mic_error"):
+            if self.state not in READY:
                 return
-            self.target_hwnd = user32.GetForegroundWindow()
+            # A click on the tray moves the focus to the taskbar. Use the window before it.
+            self.on_foreground(user32.GetForegroundWindow())
+            self.target_hwnd = self.last_window
             try:
                 self.recorder.start()
             except Exception:
@@ -181,38 +200,107 @@ class WhisperBrew:
         else:
             self.start()
 
+    def retry(self):
+        """Transcribe the last failed recording again."""
+        with self.lock:
+            if self.failed_job and self.state in READY:
+                job, self.failed_job = self.failed_job, None
+                self.set_state("transcribing")
+                self.jobs.put(job)
+
     def worker(self):
         while True:
             audio, hwnd = self.jobs.get()
+            text, old, result = "", None, "idle"
             try:
-                t = time.time()
+                started = time.time()
                 segs, _ = self.model.transcribe(audio, language=self.language(), beam_size=5, vad_filter=True,
                                                 condition_on_previous_text=False,
-                                                initial_prompt=settings["initial_prompt"])
+                                                initial_prompt=settings["initial_prompt"] or None)
                 text = " ".join(s.text.strip() for s in segs).strip()
-                log.info("%.1fs of audio -> %.2fs", len(audio) / SAMPLE_RATE, time.time() - t)
+                log.info("%.1fs of audio -> %.2fs", len(audio) / SAMPLE_RATE, time.time() - started)
                 if settings["log_transcripts"]:
                     log.info("Text: %s", text)
                 if text:
-                    paste(text, hwnd)
+                    old = paste(text, hwnd)
+                    if old is None:
+                        result = "copied"
+                self.failed_job = None
             except Exception:
                 log.exception("Transcription failed")
-            self.set_state("idle")
+                self.failed_job = audio, hwnd
+                result = "failed"
+            self.set_state(result)
+            if result != "idle":
+                self.bridge.notice.emit(result)
+            if old is not None:
+                restore_clipboard(old, text)
+
+
+# ---------- Target window ----------
+def window_class(hwnd):
+    name = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, name, 256)
+    return name.value
+
+
+def accepts_text(hwnd):
+    """Return False for the taskbar and for the menu and helper windows of this app."""
+    if not hwnd or window_class(hwnd) in TASKBAR:
+        return False
+    pid = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value != os.getpid():
+        return True
+    helper = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    return bool(user32.IsWindowVisible(hwnd)) and not helper
+
+
+def watch_foreground(callback):
+    """Call back with each window that gets the focus. Needs the Qt event loop. Keep the result alive."""
+    prototype = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_long,
+                                   ctypes.c_long, ctypes.c_ulong, ctypes.c_ulong)
+    handler = prototype(lambda _hook, _event, hwnd, *_: callback(hwnd))
+    EVENT_SYSTEM_FOREGROUND = 3
+    user32.SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, handler, 0, 0, 0)
+    return handler
+
+
+def focus(hwnd):
+    """Bring the window to the front. Return False when it is gone or Windows refuses."""
+    if not hwnd or not user32.IsWindow(hwnd) or user32.IsIconic(hwnd) or window_class(hwnd) in DESKTOP:
+        return False
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+    user32.SetForegroundWindow(hwnd)
+    deadline = time.monotonic() + 0.5
+    while user32.GetForegroundWindow() != hwnd:
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    time.sleep(0.08)  # Let the window restore its text cursor
+    return True
 
 
 def paste(text, hwnd):
-    try:
-        old = pyperclip.paste()
-    except Exception:
-        old = None
-    pyperclip.copy(text)
-    if hwnd and user32.GetForegroundWindow() != hwnd:
-        user32.SetForegroundWindow(hwnd)
-        time.sleep(0.08)
+    """Type into the window and return the old clipboard. If the window cannot get the
+    focus, leave the text on the clipboard and return None."""
+    if not focus(hwnd):
+        clipboard.set_text(text)
+        return None
+    old = clipboard.snapshot()
+    clipboard.set_text(text)
     keyboard.send("ctrl+v")
-    time.sleep(0.25)
-    if old is not None:
-        pyperclip.copy(old)
+    return old
+
+
+def restore_clipboard(old, text):
+    time.sleep(PASTE_TIME)
+    try:
+        if clipboard.get_text() == text:  # Keep anything copied in the meantime
+            clipboard.replace(old)
+    except Exception:
+        log.exception("Could not restore the clipboard")
 
 
 # ---------- Floating button ----------
@@ -239,7 +327,6 @@ class FloatingButton(QWidget):
     def showEvent(self, e):
         super().showEvent(e)
         hwnd = int(self.winId())  # Keep clicks from taking focus
-        GWL_EXSTYLE, WS_EX_NOACTIVATE = -20, 0x08000000
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, user32.GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE)
 
     def on_state(self, s):
@@ -282,7 +369,7 @@ class FloatingButton(QWidget):
         fill = QColor("#2a2c31" if self.hover else "#1c1d21")
         if st == "recording":
             fill = QColor(RED)
-        elif st in ("error", "mic_error"):
+        elif st in ("error", "mic_error", "failed", "copied"):
             fill = QColor("#7f1d1d")
         p.setPen(QPen(QColor(255, 255, 255, 34), 1) if st != "recording" else Qt.NoPen)
         p.setBrush(fill)
@@ -336,6 +423,12 @@ class FloatingButton(QWidget):
 
 
 def main():
+    # Allow only one instance. The installer also looks for this mutex.
+    _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\WhisperBrew")
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        user32.MessageBoxW(None, t("running"), "Whisper Brew", 0x40)
+        sys.exit(0)
+
     qapp = QApplication(sys.argv)
     qapp.setQuitOnLastWindowClosed(False)
     bridge = Bridge()
@@ -357,6 +450,19 @@ def main():
         windows["settings"].raise_()
         windows["settings"].activateWindow()
 
+    def open_wizard(repair=False):
+        if "wizard" in windows:
+            windows["wizard"].activateWindow()
+            return
+        wizard = windows["wizard"] = Wizard(app, bridge, [n for _, n in input_devices()], repair)
+
+        def finish_setup():
+            windows.pop("wizard").deleteLater()
+            btn.setVisible(act_btn.isChecked())
+
+        wizard.finished.connect(finish_setup)
+        wizard.show()
+
     menu = QMenu()
     status = QAction(menu)
     status.setEnabled(False)
@@ -364,6 +470,10 @@ def main():
     menu.addSeparator()
     act_rec = menu.addAction("")
     act_rec.triggered.connect(lambda: threading.Thread(target=app.toggle, daemon=True).start())
+    act_retry = menu.addAction("")
+    act_retry.triggered.connect(app.retry)
+    act_repair = menu.addAction("")
+    act_repair.triggered.connect(lambda: open_wizard(repair=True))
     act_btn = menu.addAction("")
     act_btn.setCheckable(True)
     act_btn.setChecked(True)
@@ -387,32 +497,35 @@ def main():
         tray.setToolTip(f"Whisper Brew — {app.label()}")
         status.setText(f"Whisper Brew — {app.label()}")
         btn.on_state(app.state)
+        act_retry.setVisible(app.failed_job is not None)
+        act_repair.setVisible(app.state == "error")
 
     def retranslate():
-        for action, key in ((act_rec, "record"), (act_btn, "show_button"), (act_settings, "settings"),
-                            (act_log, "open_log"), (act_quit, "quit")):
+        for action, key in ((act_rec, "record"), (act_retry, "retry_last"), (act_repair, "repair"),
+                            (act_btn, "show_button"), (act_settings, "settings"), (act_log, "open_log"), (act_quit, "quit")):
             action.setText(t(key))
         btn.setToolTip(t("tooltip", key=settings["hotkey"].upper()))
         on_state()
 
     bridge.state_changed.connect(on_state)
     bridge.settings_changed.connect(retranslate)
+    bridge.notice.connect(lambda name: tray.showMessage("Whisper Brew", t(name), QSystemTrayIcon.Warning))
+    bridge.load_failed.connect(lambda: open_wizard(repair=True))
+    _watcher = watch_foreground(app.on_foreground)
     app.bind_hotkey()
     threading.Thread(target=app.worker, daemon=True).start()
 
     if settings["setup_done"] and models.any_ready():
         btn.show()
-        threading.Thread(target=app.load_model, daemon=True).start()
+
+        def load():
+            if not app.load_model():
+                bridge.load_failed.emit()
+
+        threading.Thread(target=load, daemon=True).start()
     else:
         app.state = "setup"
-        wizard = windows["wizard"] = Wizard(app, bridge, [n for _, n in input_devices()])
-
-        def finish_setup():
-            windows.pop("wizard").deleteLater()
-            btn.setVisible(act_btn.isChecked())
-
-        wizard.finished.connect(finish_setup)
-        wizard.show()
+        open_wizard()
     retranslate()
     tray.show()
 
@@ -420,6 +533,8 @@ def main():
 
 
 if __name__ == "__main__":
+    logging.basicConfig(filename=BASE / "whisper_brew.log", level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
     try:
         main()
     except Exception:

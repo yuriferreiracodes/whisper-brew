@@ -17,6 +17,12 @@ TEXT = {
     "transcribing": ("Transcribing…", "Transcrevendo…", "Transcribiendo…"),
     "mic_error": ("Microphone error — try again", "Erro no microfone — tente de novo",
                   "Error del micrófono — inténtalo de nuevo"),
+    "failed": ("Transcription failed. Right-click the microphone to try the same recording again.",
+               "A transcrição falhou. Clique com o botão direito no microfone para tentar a mesma gravação de novo.",
+               "La transcripción falló. Haz clic derecho en el micrófono para reintentar la misma grabación."),
+    "copied": ("Could not type in the window. The text is copied: press Ctrl+V where you want it.",
+               "Não foi possível digitar na janela. O texto está copiado: aperte Ctrl+V onde quiser.",
+               "No se pudo escribir en la ventana. El texto está copiado: pulsa Ctrl+V donde quieras."),
     "error": ("Error — see whisper_brew.log", "Erro — veja whisper_brew.log",
               "Error — consulta whisper_brew.log"),
     "running": ("Whisper Brew is already running. Check the system tray.",
@@ -24,6 +30,9 @@ TEXT = {
                 "Whisper Brew ya está abierto. Búscalo en la bandeja del sistema."),
     # Menu
     "record": ("Record / stop", "Gravar / parar", "Grabar / parar"),
+    "retry_last": ("Transcribe the last recording again", "Transcrever a última gravação de novo",
+                   "Transcribir de nuevo la última grabación"),
+    "repair": ("Repair the voice model…", "Reparar o modelo de voz…", "Reparar el modelo de voz…"),
     "show_button": ("Show floating button", "Mostrar botão flutuante", "Mostrar botón flotante"),
     "settings": ("Settings…", "Configurações…", "Configuración…"),
     "open_log": ("Open log", "Abrir log", "Abrir registro"),
@@ -82,6 +91,10 @@ TEXT = {
                      "Os detalhes estão em whisper_brew.log.",
                      "No funcionó. Revisa la conexión y el espacio en disco e inténtalo de nuevo.\n"
                      "Los detalles están en whisper_brew.log."),
+    "model_broken": ("The voice model did not open. The file may be damaged.\nDownload it again ({size}).",
+                     "O modelo de voz não abriu. O arquivo pode estar danificado.\nBaixe de novo ({size}).",
+                     "El modelo de voz no se abrió. El archivo puede estar dañado.\n"
+                     "Descárgalo de nuevo ({size})."),
     "try_title": ("Try it now", "Teste agora", "Pruébalo ahora"),
     "try_body": ("Click the box, hold {key}, say something and let go.",
                  "Clique na caixa, segure {key}, fale algo e solte.",

@@ -39,7 +39,8 @@ def tray_icon(state):
             mic_renderer(WHITE if state == "recording" else "#1f2937", 2.4).render(
                 p, QRectF(pad, pad, size - 2 * pad, size - 2 * pad))
         else:
-            color = {"idle": WHITE, "setup": GRAY, "loading": GRAY, "mic_error": RED, "error": RED}[state]
+            color = {"idle": WHITE, "setup": GRAY, "loading": GRAY, "mic_error": RED, "failed": RED,
+                     "copied": AMBER, "error": RED}[state]
             pad = size * 0.04
             mic_renderer(color, 2.2).render(p, QRectF(pad, pad, size - 2 * pad, size - 2 * pad))
         p.end()
