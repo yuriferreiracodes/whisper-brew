@@ -37,6 +37,14 @@ git diff --check
 git diff --cached --check
 ```
 
+The unit tests also run on GitHub for each pull request. For changes to recording,
+focus, clipboard or the hotkey, also run the end-to-end checks on Windows. They use
+the real model and windows, and a Windows voice instead of the microphone.
+
+```bash
+python e2e.py
+```
+
 For behavior changes, test on Windows with a microphone, the local model
 and an NVIDIA GPU with CUDA. Use a disposable text editor and sample speech.
 
