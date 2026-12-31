@@ -15,9 +15,7 @@ DEFAULTS = {
     "language": "pt",          # Speech language, or "auto" to detect it
     "device": "auto",          # "auto" uses the GPU when it works, then the CPU
     "log_transcripts": False,  # Save dictated text in whisper_brew.log
-    # Help Whisper recognize technical terms.
-    "initial_prompt": ("Claude, Claude Code, Python, Rust, LangGraph, LangChain, RAG, LLM, API, "
-                       "deploy, commit, pull request, Laravel, Docker, Terraform, n8n, prompt."),
+    "initial_prompt": "",      # Names and terms that help Whisper recognize them
 }
 CHOICES = {
     "ui_language": ("auto", "pt", "en", "es"),

@@ -42,6 +42,7 @@ es.PackagesFailed=La descarga no terminó. Revisa la conexión y ejecuta este in
 [Files]
 Source: "whisper_brew.py"; DestDir: "{app}"
 Source: "art.py"; DestDir: "{app}"
+Source: "clipboard.py"; DestDir: "{app}"
 Source: "i18n.py"; DestDir: "{app}"
 Source: "models.py"; DestDir: "{app}"
 Source: "recorder.py"; DestDir: "{app}"

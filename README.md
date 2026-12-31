@@ -26,6 +26,9 @@ The installer is not signed, so Windows may show an "unknown publisher" warning.
 
 You can also click the mic button to start and click it again to stop.
 
+If the app cannot type in the window, your text stays on the clipboard. Press **Ctrl+V** where you want it.
+If a transcription fails, right-click the mic button to transcribe the same recording again.
+
 ## Settings
 
 Right-click the tray icon and choose **Settings**. Changes apply when you save.
@@ -37,7 +40,8 @@ and start the app again. The default is `auto`.
 ## Privacy
 
 Your voice stays on your PC.
-Whisper Brew uses the clipboard to paste your text.
+Whisper Brew uses the clipboard to paste your text, then puts back what you had copied.
+It asks Windows to keep your text out of the clipboard history (Win+V) and cloud clipboard.
 It does not save your text unless you turn that on in Settings.
 Logs from older versions may contain your text. Delete `whisper_brew.log` to remove it.
 

@@ -27,19 +27,21 @@ class Model:
     repo: str
     revision: str  # Pinned so that every install gets the same files
     size: int      # Download size in bytes
+    bin_size: int  # Size of model.bin, to find files that were cut short
 
     @property
     def path(self):
         return BASE / self.folder
 
     def is_ready(self):
-        return (self.path / "model.bin").is_file()
+        file = self.path / "model.bin"
+        return file.is_file() and file.stat().st_size == self.bin_size
 
 
 GPU_MODEL = Model("model", "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
-                  "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf", 1_621_666_000)
+                  "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf", 1_621_666_000, 1_617_884_929)
 CPU_MODEL = Model("model-small", "Systran/faster-whisper-small",
-                  "536b0662742c02347bc0e980a01041f333bce120", 486_212_000)
+                  "536b0662742c02347bc0e980a01041f333bce120", 486_212_000, 483_546_902)
 
 
 def choose(device):

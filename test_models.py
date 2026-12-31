@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,13 +12,32 @@ class ModelTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.base = Path(folder.name)
-        patcher = patch.object(models, "BASE", self.base)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, value in (("BASE", self.base), ("GPU_MODEL", replace(models.GPU_MODEL, bin_size=1)),
+                            ("CPU_MODEL", replace(models.CPU_MODEL, bin_size=1))):
+            patcher = patch.object(models, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def add(self, model):
         model.path.mkdir()
-        (model.path / "model.bin").touch()
+        (model.path / "model.bin").write_bytes(b"x")
+
+    def test_a_model_that_was_cut_short_is_not_ready(self):
+        self.add(models.GPU_MODEL)
+        self.assertTrue(models.GPU_MODEL.is_ready())
+        (models.GPU_MODEL.path / "model.bin").write_bytes(b"")
+        self.assertFalse(models.any_ready())
+
+    def test_download_replaces_a_damaged_model(self):
+        self.add(models.CPU_MODEL)
+
+        def fake(repo, local_dir, **_):
+            local_dir.mkdir()
+            (local_dir / "model.bin").write_bytes(b"y")
+
+        with patch("huggingface_hub.snapshot_download", fake):
+            models.download(models.CPU_MODEL, lambda _: None)
+        self.assertEqual((models.CPU_MODEL.path / "model.bin").read_bytes(), b"y")
 
     def test_chooses_model_for_the_hardware(self):
         for count, expected in ((1, models.GPU_MODEL), (0, models.CPU_MODEL)):
