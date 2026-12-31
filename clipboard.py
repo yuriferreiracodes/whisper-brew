@@ -14,7 +14,6 @@ for function, result, *arguments in (
         (user32.GetClipboardData, wintypes.HANDLE, wintypes.UINT),
         (user32.SetClipboardData, wintypes.HANDLE, wintypes.UINT, wintypes.HANDLE),
         (user32.RegisterClipboardFormatW, wintypes.UINT, wintypes.LPCWSTR),
-        (user32.GetClipboardSequenceNumber, wintypes.DWORD),
         (user32.CreateWindowExW, wintypes.HWND, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
          wintypes.DWORD, *[ctypes.c_int] * 4, wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID),
         (user32.DestroyWindow, wintypes.BOOL, wintypes.HWND),
@@ -95,22 +94,16 @@ def snapshot():
 
 
 def replace(items):
-    """Replace the clipboard and return its sequence number."""
+    """Replace everything on the clipboard."""
     with _open():
         user32.EmptyClipboard()
         for fmt, data in items:
             _write(fmt, data)
-    return sequence()
-
-
-def sequence():
-    """Return a number that changes with every clipboard change."""
-    return user32.GetClipboardSequenceNumber()
 
 
 def set_text(text, private=True):
     data = (text + "\0").encode("utf-16-le", "surrogatepass")
-    return replace([(CF_UNICODETEXT, data)] + (_PRIVATE if private else []))
+    replace([(CF_UNICODETEXT, data)] + (_PRIVATE if private else []))
 
 
 def get_text():
